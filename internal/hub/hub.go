@@ -265,6 +265,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeFileRead(peer, env)
 	case protocol.TypeNodeFileWrite:
 		h.handleNodeFileWrite(peer, env)
+	case protocol.TypeNodeMcpCall:
+		h.handleNodeMcpCall(peer, env)
 	case protocol.TypeSessionSubscribe:
 		h.handleSessionSubscribe(peer, env)
 	case protocol.TypeSessionUnsubscribe:
@@ -655,6 +657,27 @@ func (h *Hub) handleNodeFileWrite(peer *Peer, env protocol.Envelope) {
 	}
 	payload.NodeID = targetNodeID
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeFileWrite, payload)
+}
+
+func (h *Hub) handleNodeMcpCall(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeMcpCallPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	toolName := strings.TrimSpace(payload.ToolName)
+	if targetNodeID == "" || toolName == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.mcp.call requires nodeId and toolName"))
+		return
+	}
+	if len(payload.DelegationChain) >= h.maxDelegationDepth {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("delegation depth exceeded limit (%d)", h.maxDelegationDepth)))
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.ToolName = toolName
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeMcpCall, payload)
 }
 
 func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {

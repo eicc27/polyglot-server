@@ -698,6 +698,25 @@ func TestRemoteShellSkillsAndFilePreviewRouting(t *testing.T) {
 		t.Fatalf("file.write ack corr = %q, want %q", gotWrite.CorrelationID, writeEnv.ID)
 	}
 
+	// 4b. node.mcp.call generic remote Polyglot MCP proxy
+	mcpEnv, _ := protocol.NewEnvelope(protocol.TypeNodeMcpCall, protocol.NodeMcpCallPayload{
+		NodeID:   "node-a",
+		ToolName: "polyglot_read_session",
+		Args:     map[string]any{"id": "sess-1"},
+	})
+	writeEnvelope(t, clientB, mcpEnv)
+	fwdMcp := readUntilType(t, nodeA, protocol.TypeNodeMcpCall)
+	mcpAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":         true,
+		"statusCode": 200,
+		"body":       map[string]any{"ok": true, "session": map[string]any{"id": "sess-1"}},
+	})
+	mcpAck.CorrelationID = fwdMcp.CorrelationID
+	writeEnvelope(t, nodeA, mcpAck)
+	if gotMcp := readUntilType(t, clientB, protocol.TypeAck); gotMcp.CorrelationID != mcpEnv.ID {
+		t.Fatalf("node.mcp.call ack corr = %q, want %q", gotMcp.CorrelationID, mcpEnv.ID)
+	}
+
 	// 5. Offline node returns structured node_offline error.
 	offlineEnv, _ := protocol.NewEnvelope(protocol.TypeNodeFileRead, protocol.NodeFileReadPayload{
 		NodeID: "node-missing",

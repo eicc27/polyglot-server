@@ -26,6 +26,7 @@ const (
 	TypeNodeSkillsList = "node.skills.list"
 	TypeNodeFileRead   = "node.file.read"
 	TypeNodeFileWrite  = "node.file.write"
+	TypeNodeMcpCall    = "node.mcp.call"
 
 	TypeSessionCreate      = "session.create"
 	TypeSessionConfigSet   = "session.config.set"

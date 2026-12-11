@@ -261,3 +261,13 @@ type NodeFileWritePayload struct {
 	WorkspacePath *string `json:"workspacePath,omitempty"`
 	Text          string  `json:"text"`
 }
+
+// NodeMcpCallPayload mirrors NodeMcpCallRequest in hub-protocol-v1.schema.json.
+type NodeMcpCallPayload struct {
+	NodeID          string         `json:"nodeId,omitempty"`
+	ToolName        string         `json:"toolName"`
+	Args            map[string]any `json:"args,omitempty"`
+	CallerNodeID    *string        `json:"callerNodeId,omitempty"`
+	CallerSessionID *string        `json:"callerSessionId,omitempty"`
+	DelegationChain []string       `json:"delegationChain,omitempty"`
+}
