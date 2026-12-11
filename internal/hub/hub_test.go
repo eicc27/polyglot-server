@@ -579,3 +579,134 @@ func TestRemoteSessionCreateAndConfigSetRouting(t *testing.T) {
 		t.Fatalf("config ack correlationId = %q, want %q", gotCfgAck.CorrelationID, cfgEnv.ID)
 	}
 }
+
+func TestRemoteShellSkillsAndFilePreviewRouting(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	_, clientB := th.pairAndDial("Desktop B", auth.RoleDual)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", nil)
+
+	// 1. session.shell
+	shellEnv, _ := protocol.NewEnvelope(protocol.TypeSessionShell, protocol.SessionShellPayload{
+		NodeID:          "node-a",
+		SessionID:       "sess-1",
+		Command:         "uname -a",
+		SharedWithAgent: true,
+	})
+	shellEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, shellEnv)
+	fwdShell := readUntilType(t, nodeA, protocol.TypeSessionShell)
+	gotShell, err := protocol.DecodePayload[protocol.SessionShellPayload](fwdShell)
+	if err != nil || gotShell.Command != "uname -a" || !gotShell.SharedWithAgent {
+		t.Fatalf("unexpected session.shell: %+v err=%v", gotShell, err)
+	}
+	writeEnvelope(t, nodeA, protocol.NewAckEnvelope(fwdShell.CorrelationID, "node-a", "shell_completed"))
+	if ack := readUntilType(t, clientB, protocol.TypeAck); ack.CorrelationID != shellEnv.ID {
+		t.Fatalf("shell ack corr = %q, want %q", ack.CorrelationID, shellEnv.ID)
+	}
+
+	// 2. shell.highlight & shell.complete
+	hlEnv, _ := protocol.NewEnvelope(protocol.TypeShellHighlight, protocol.ShellHighlightPayload{
+		NodeID:  "node-a",
+		Command: "git status",
+	})
+	writeEnvelope(t, clientB, hlEnv)
+	fwdHl := readUntilType(t, nodeA, protocol.TypeShellHighlight)
+	hlAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":        true,
+		"shellName": "zsh",
+		"platform":  "macos",
+		"spans":     []map[string]any{{"start": 0, "end": 3, "fg": "green"}},
+	})
+	hlAck.CorrelationID = fwdHl.CorrelationID
+	writeEnvelope(t, nodeA, hlAck)
+	gotHlAck := readUntilType(t, clientB, protocol.TypeAck)
+	if gotHlAck.CorrelationID != hlEnv.ID {
+		t.Fatalf("highlight ack corr = %q, want %q", gotHlAck.CorrelationID, hlEnv.ID)
+	}
+
+	compEnv, _ := protocol.NewEnvelope(protocol.TypeShellComplete, protocol.ShellCompletePayload{
+		NodeID:       "node-a",
+		Command:      "cat READ",
+		CursorOffset: 8,
+	})
+	writeEnvelope(t, clientB, compEnv)
+	fwdComp := readUntilType(t, nodeA, protocol.TypeShellComplete)
+	compAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":           true,
+		"replaceStart": 4,
+		"replaceEnd":   8,
+		"items":        []map[string]any{{"insertText": "README.md", "displayLabel": "README.md", "kind": "file"}},
+	})
+	compAck.CorrelationID = fwdComp.CorrelationID
+	writeEnvelope(t, nodeA, compAck)
+	if gotComp := readUntilType(t, clientB, protocol.TypeAck); gotComp.CorrelationID != compEnv.ID {
+		t.Fatalf("complete ack corr = %q, want %q", gotComp.CorrelationID, compEnv.ID)
+	}
+
+	// 3. node.skills.list
+	skillsEnv, _ := protocol.NewEnvelope(protocol.TypeNodeSkillsList, protocol.NodeSkillsListPayload{
+		NodeID: "node-a",
+	})
+	writeEnvelope(t, clientB, skillsEnv)
+	fwdSkills := readUntilType(t, nodeA, protocol.TypeNodeSkillsList)
+	skillsAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":     true,
+		"skills": []map[string]any{{"slug": "deploy-prod", "name": "Deploy Prod", "description": "Remote deploy"}},
+	})
+	skillsAck.CorrelationID = fwdSkills.CorrelationID
+	writeEnvelope(t, nodeA, skillsAck)
+	if gotSkills := readUntilType(t, clientB, protocol.TypeAck); gotSkills.CorrelationID != skillsEnv.ID {
+		t.Fatalf("skills ack corr = %q, want %q", gotSkills.CorrelationID, skillsEnv.ID)
+	}
+
+	// 4. node.file.read & node.file.write
+	readEnv, _ := protocol.NewEnvelope(protocol.TypeNodeFileRead, protocol.NodeFileReadPayload{
+		NodeID: "node-a",
+		Path:   "README.md",
+	})
+	writeEnvelope(t, clientB, readEnv)
+	fwdRead := readUntilType(t, nodeA, protocol.TypeNodeFileRead)
+	readAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok": true,
+		"file": map[string]any{
+			"path":     "README.md",
+			"exists":   true,
+			"isBinary": false,
+			"mimeType": "text/markdown",
+			"text":     "# Hello Remote",
+		},
+	})
+	readAck.CorrelationID = fwdRead.CorrelationID
+	writeEnvelope(t, nodeA, readAck)
+	if gotRead := readUntilType(t, clientB, protocol.TypeAck); gotRead.CorrelationID != readEnv.ID {
+		t.Fatalf("file.read ack corr = %q, want %q", gotRead.CorrelationID, readEnv.ID)
+	}
+
+	writeEnv, _ := protocol.NewEnvelope(protocol.TypeNodeFileWrite, protocol.NodeFileWritePayload{
+		NodeID: "node-a",
+		Path:   "README.md",
+		Text:   "# Updated Remote",
+	})
+	writeEnvelope(t, clientB, writeEnv)
+	fwdWrite := readUntilType(t, nodeA, protocol.TypeNodeFileWrite)
+	writeEnvelope(t, nodeA, protocol.NewAckEnvelope(fwdWrite.CorrelationID, "node-a", "file_written"))
+	if gotWrite := readUntilType(t, clientB, protocol.TypeAck); gotWrite.CorrelationID != writeEnv.ID {
+		t.Fatalf("file.write ack corr = %q, want %q", gotWrite.CorrelationID, writeEnv.ID)
+	}
+
+	// 5. Offline node returns structured node_offline error.
+	offlineEnv, _ := protocol.NewEnvelope(protocol.TypeNodeFileRead, protocol.NodeFileReadPayload{
+		NodeID: "node-missing",
+		Path:   "README.md",
+	})
+	writeEnvelope(t, clientB, offlineEnv)
+	errEnv := readUntilType(t, clientB, protocol.TypeError)
+	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+	if err != nil || errPayload.Code != "node_offline" {
+		t.Fatalf("expected node_offline error, got %+v err=%v", errPayload, err)
+	}
+}
