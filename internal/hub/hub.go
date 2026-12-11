@@ -74,6 +74,16 @@ func WithMaxDelegationDepth(depth int) Option {
 	}
 }
 
+// WithDevLatency injects a synthetic round-trip delay across forwarded Hub
+// frames for local weak-network testing. Zero disables latency injection.
+func WithDevLatency(rtt time.Duration) Option {
+	return func(h *Hub) {
+		if rtt > 0 {
+			h.devLatency = rtt
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -83,6 +93,7 @@ type Hub struct {
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
 	maxDelegationDepth int
+	devLatency         time.Duration
 	peerSeq            atomic.Uint64
 
 	mu              sync.RWMutex
@@ -172,6 +183,18 @@ func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.Dev
 		if err := env.Validate(); err != nil {
 			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_envelope", err.Error()))
 			continue
+		}
+		if h.devLatency > 0 && env.Type != protocol.TypeNodeHeartbeat {
+			hop := h.devLatency / 2
+			if hop > 0 {
+				timer := time.NewTimer(hop)
+				select {
+				case <-connCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
 		}
 		h.dispatch(peer, env)
 	}

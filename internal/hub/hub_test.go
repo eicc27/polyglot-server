@@ -24,13 +24,13 @@ type testHarness struct {
 	srv   *httptest.Server
 }
 
-func newTestHarness(t *testing.T) *testHarness {
+func newTestHarness(t *testing.T, opts ...hub.Option) *testHarness {
 	t.Helper()
 	store, err := auth.Open("")
 	if err != nil {
 		t.Fatalf("auth.Open() error = %v", err)
 	}
-	h := hub.New()
+	h := hub.New(opts...)
 	mux := http.NewServeMux()
 	mux.Handle("/v1/ws", auth.RequireBearer(store)(http.HandlerFunc(h.ServeWS)))
 	srv := httptest.NewServer(mux)
@@ -708,5 +708,40 @@ func TestRemoteShellSkillsAndFilePreviewRouting(t *testing.T) {
 	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
 	if err != nil || errPayload.Code != "node_offline" {
 		t.Fatalf("expected node_offline error, got %+v err=%v", errPayload, err)
+	}
+}
+
+func TestDevLatencyInjection(t *testing.T) {
+	t.Parallel()
+	th := newTestHarness(t, hub.WithDevLatency(100*time.Millisecond))
+	_, nodeA := th.pairAndDial("NodeA", "dual")
+	_, clientB := th.pairAndDial("ClientB", "client")
+
+	reg, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:   "node-lat",
+		Name:     "Node Lat",
+		Kind:     "desktop",
+		Platform: "macos",
+	})
+	writeEnvelope(t, nodeA, reg)
+	_ = readUntilType(t, nodeA, protocol.TypeAck)
+
+	start := time.Now()
+	hlEnv, _ := protocol.NewEnvelope(protocol.TypeShellHighlight, protocol.ShellHighlightPayload{
+		NodeID:  "node-lat",
+		Command: "git status",
+	})
+	writeEnvelope(t, clientB, hlEnv)
+	fwd := readUntilType(t, nodeA, protocol.TypeShellHighlight)
+	ack, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{"ok": true, "spans": []any{}})
+	ack.CorrelationID = fwd.CorrelationID
+	writeEnvelope(t, nodeA, ack)
+	got := readUntilType(t, clientB, protocol.TypeAck)
+	elapsed := time.Since(start)
+	if got.CorrelationID != hlEnv.ID {
+		t.Fatalf("ack corr = %q, want %q", got.CorrelationID, hlEnv.ID)
+	}
+	if elapsed < 75*time.Millisecond {
+		t.Fatalf("expected synthetic RTT >= 75ms, got %v", elapsed)
 	}
 }
