@@ -1,0 +1,400 @@
+name: Container Images (GHCR)
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Trigger downstream infra deploy after pushing images"
+        required: false
+        default: true
+        type: boolean
+      flavor:
+        description: "Flavor to announce in downstream deploy dispatch"
+        required: false
+        default: relay
+        type: choice
+        options:
+          - relay
+          - c2s
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  verify:
+    name: Verify Go Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+
+  image-relay:
+    name: Build & Publish GHCR (relay)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    outputs:
+      primary_tag: ${{ steps.tags.outputs.primary_tag }}
+      digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.ref.outputs.image_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags & version
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAGS=()
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PRIMARY_TAG="${VER}-relay"
+            TAGS+=("${IMAGE_LOWER}:${VER}-relay")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-relay")
+            if [[ "${VER}" != *-* ]]; then
+              TAGS+=("${IMAGE_LOWER}:relay")
+              TAGS+=("${IMAGE_LOWER}:latest-relay")
+            fi
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            VER="main-${SHORT_SHA}"
+            PRIMARY_TAG="sha-${SHORT_SHA}-relay"
+            TAGS+=("${IMAGE_LOWER}:relay")
+            TAGS+=("${IMAGE_LOWER}:main-relay")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-relay")
+          else
+            VER="pr-${SHORT_SHA}"
+            PRIMARY_TAG="pr-${SHORT_SHA}-relay"
+            TAGS+=("${IMAGE_LOWER}:pr-${SHORT_SHA}-relay")
+          fi
+
+          {
+            echo "image_lower=${IMAGE_LOWER}"
+            echo "version=${VER}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push relay image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: relay
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.tags.outputs.version }}
+          cache-from: type=gha,scope=relay
+          cache-to: type=gha,mode=max,scope=relay
+
+      - name: Smoke test relay container (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}:${{ steps.tags.outputs.primary_tag }}"
+          CID="$(docker run -d -p 127.0.0.1:18787:8787 "${IMG}" --addr 0.0.0.0:8787 --data-dir /data --pair-if-empty)"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:18787/v1/health | jq -e '.ok == true' >/dev/null 2>&1; then
+              curl -sf http://127.0.0.1:18787/v1/health
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "${CID}"
+          exit 1
+
+      - name: Emit immutable image reference
+        id: ref
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}"
+          TAG="${{ steps.tags.outputs.primary_tag }}"
+          DIGEST="${{ steps.build.outputs.digest }}"
+          echo "image_ref=${IMG}:${TAG}@${DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  image-c2s:
+    name: Build & Publish GHCR (c2s with polyglot-acpd)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    outputs:
+      primary_tag: ${{ steps.tags.outputs.primary_tag }}
+      digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.ref.outputs.image_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags & version
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAGS=()
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PRIMARY_TAG="${VER}-c2s"
+            TAGS+=("${IMAGE_LOWER}:${VER}-c2s")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-c2s")
+            if [[ "${VER}" != *-* ]]; then
+              TAGS+=("${IMAGE_LOWER}:c2s")
+              TAGS+=("${IMAGE_LOWER}:latest-c2s")
+            fi
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            VER="main-${SHORT_SHA}"
+            PRIMARY_TAG="sha-${SHORT_SHA}-c2s"
+            TAGS+=("${IMAGE_LOWER}:c2s")
+            TAGS+=("${IMAGE_LOWER}:main-c2s")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-c2s")
+          else
+            VER="pr-${SHORT_SHA}"
+            PRIMARY_TAG="pr-${SHORT_SHA}-c2s"
+            TAGS+=("${IMAGE_LOWER}:pr-${SHORT_SHA}-c2s")
+          fi
+
+          {
+            echo "image_lower=${IMAGE_LOWER}"
+            echo "version=${VER}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push c2s image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: c2s
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.tags.outputs.version }}
+          cache-from: type=gha,scope=c2s
+          cache-to: type=gha,mode=max,scope=c2s
+
+      - name: Smoke test c2s container (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}:${{ steps.tags.outputs.primary_tag }}"
+          CID="$(docker run -d -p 127.0.0.1:18788:8787 "${IMG}")"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18788/v1/health | jq -e '.ok == true and .acpdBackend.connected == true' >/dev/null 2>&1; then
+              curl -sf http://127.0.0.1:18788/v1/health
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "${CID}"
+          exit 1
+
+      - name: Emit immutable image reference
+        id: ref
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}"
+          TAG="${{ steps.tags.outputs.primary_tag }}"
+          DIGEST="${{ steps.build.outputs.digest }}"
+          echo "image_ref=${IMG}:${TAG}@${DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  dispatch-deploy:
+    name: Dispatch Downstream Infra Deploy
+    needs: [image-relay, image-c2s]
+    if: >-
+      vars.INFRA_DEPLOY_REPO != '' &&
+      (
+        (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+        (github.event_name == 'workflow_dispatch' && inputs.deploy == true)
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse downstream repo owner and name
+        id: target
+        shell: bash
+        env:
+          TARGET_REPO: ${{ vars.INFRA_DEPLOY_REPO }}
+        run: |
+          set -euo pipefail
+          OWNER="${TARGET_REPO%%/*}"
+          REPO="${TARGET_REPO#*/}"
+          if [[ -z "$OWNER" || -z "$REPO" || "$OWNER" == "$TARGET_REPO" ]]; then
+            echo "::error::vars.INFRA_DEPLOY_REPO must be formatted as owner/repo" >&2
+            exit 1
+          fi
+          echo "owner=${OWNER}" >> "${GITHUB_OUTPUT}"
+          echo "repo=${REPO}" >> "${GITHUB_OUTPUT}"
+          echo "full=${OWNER}/${REPO}" >> "${GITHUB_OUTPUT}"
+
+      - name: Detect dispatch authentication method
+        id: auth-check
+        shell: bash
+        env:
+          APP_ID: ${{ vars.POLYGLOT_APP_ID }}
+          HAS_APP_KEY: ${{ secrets.POLYGLOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APP_ID}" && "${HAS_APP_KEY}" == "true" ]]; then
+            echo "use_app=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "use_app=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint short-lived GitHub App token (preferred)
+        id: app-token
+        if: steps.auth-check.outputs.use_app == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.POLYGLOT_APP_ID }}
+          private-key: ${{ secrets.POLYGLOT_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.repo }}
+
+      - name: Send repository_dispatch to downstream infra repository
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          FALLBACK_PAT: ${{ secrets.INFRA_DISPATCH_TOKEN }}
+          TARGET_FULL: ${{ steps.target.outputs.full }}
+          FLAVOR: ${{ inputs.flavor || 'relay' }}
+          RELAY_TAG: ${{ needs.image-relay.outputs.primary_tag }}
+          RELAY_DIGEST: ${{ needs.image-relay.outputs.digest }}
+          RELAY_REF: ${{ needs.image-relay.outputs.image_ref }}
+          C2S_TAG: ${{ needs.image-c2s.outputs.primary_tag }}
+          C2S_DIGEST: ${{ needs.image-c2s.outputs.digest }}
+          C2S_REF: ${{ needs.image-c2s.outputs.image_ref }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_REF: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          GH_TOKEN="${APP_TOKEN:-${FALLBACK_PAT}}"
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::Neither Org GitHub App (POLYGLOT_APP_ID + POLYGLOT_APP_PRIVATE_KEY) nor INFRA_DISPATCH_TOKEN is configured." >&2
+            exit 1
+          fi
+
+          SELECTED_REF="${RELAY_REF}"
+          SELECTED_TAG="${RELAY_TAG}"
+          SELECTED_DIGEST="${RELAY_DIGEST}"
+          if [[ "${FLAVOR}" == "c2s" ]]; then
+            SELECTED_REF="${C2S_REF}"
+            SELECTED_TAG="${C2S_TAG}"
+            SELECTED_DIGEST="${C2S_DIGEST}"
+          fi
+
+          PAYLOAD="$(jq -n \
+            --arg flavor "${FLAVOR}" \
+            --arg image_ref "${SELECTED_REF}" \
+            --arg tag "${SELECTED_TAG}" \
+            --arg digest "${SELECTED_DIGEST}" \
+            --arg relay_ref "${RELAY_REF}" \
+            --arg relay_tag "${RELAY_TAG}" \
+            --arg relay_digest "${RELAY_DIGEST}" \
+            --arg c2s_ref "${C2S_REF}" \
+            --arg c2s_tag "${C2S_TAG}" \
+            --arg c2s_digest "${C2S_DIGEST}" \
+            --arg source_repo "${SOURCE_REPO}" \
+            --arg source_ref "${SOURCE_REF}" \
+            --arg source_sha "${SOURCE_SHA}" \
+            '{
+              event_type: "polyglot-server-image-published",
+              client_payload: {
+                flavor: $flavor,
+                image_ref: $image_ref,
+                tag: $tag,
+                digest: $digest,
+                relay_ref: $relay_ref,
+                relay_tag: $relay_tag,
+                relay_digest: $relay_digest,
+                c2s_ref: $c2s_ref,
+                c2s_tag: $c2s_tag,
+                c2s_digest: $c2s_digest,
+                source_repo: $source_repo,
+                source_ref: $source_ref,
+                source_sha: $source_sha
+              }
+            }')"
+
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${TARGET_FULL}/dispatches" \
+            -d "${PAYLOAD}"
+          echo "Dispatched polyglot-server-image-published (${FLAVOR}: ${SELECTED_TAG}) to ${TARGET_FULL}"
