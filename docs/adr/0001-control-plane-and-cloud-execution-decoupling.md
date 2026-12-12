@@ -61,7 +61,7 @@ To respect provider Terms of Service and prevent horizontal privilege escalation
   - Policies control allowed providers/models, tool execution permissions (`allowShell`, `allowFileWrite`, `allowNetwork`, `allowComputerUse`), daily/monthly spend limits, and workspace scope.
   - Pure-chat `family` profiles can optionally route through direct stateless HTTP provider adapters (sub-second TTFT, zero shell escape surface) while coding agents run in isolated MicroVM/C2C sandboxes.
 
-### 4. Dual Container Images Published to GHCR
+### 4. Dual Container Images Published to GHCR (Zero Private Deployment Coupling)
 
 `polyglot-server` publishes two container targets to `ghcr.io/polyglot-acp/polyglot-server`:
 
@@ -70,14 +70,16 @@ To respect provider Terms of Service and prevent horizontal privilege escalation
 | **`relay`** | `relay` (default) | `scratch` | `linux/amd64`, `linux/arm64` | Minimal C2C Hub / pure Control Plane (zero shell, zero `acpd` binary, minimal attack surface). |
 | **`c2s`** | `c2s` | `ubuntu:24.04` | `linux/amd64` | Single-container self-hosted C2S bundle pinning SHA256-verified `polyglot-acpd` via `acpd-daemon.lock.json`. |
 
-Downstream private IaC deployment is triggered via `repository_dispatch` (`polyglot-server-image-published`) configured strictly through repository/organization variables (`vars.INFRA_DEPLOY_REPO`) so the public `polyglot-server` repository never embeds private infrastructure identifiers.
+**Zero Downstream Coupling:** The public `polyglot-server` repository contains **no** downstream deployment jobs, private repository references, or deployment credentials—ensuring neither public YAML nor public GitHub Actions logs ever leak private infrastructure details. Private IaC repositories subscribe to GHCR publishes externally (e.g., via a GitHub `package` webhook routed through an IaC-owned AWS Lambda Function URL into `repository_dispatch`).
 
 ## Phased Delivery Roadmap
 
-### Phase 1 — CI/CD, GHCR Dual Images & Lightsail C2C Auto-Deploy (Current)
-- Publish `relay` and `c2s` multi-stage images to GHCR from `polyglot-server` (`acpd-daemon.lock.json` pinned & SHA256-verified).
+### Phase 1 — CI/CD, GHCR Dual Images & Pure-AWS Lightsail C2C Auto-Deploy (Current)
+- Publish `relay` and `c2s` multi-stage images to GHCR from `polyglot-server` (`acpd-daemon.lock.json` pinned & SHA256-verified) with zero private infra references.
 - Add `--pair-if-empty` bootstrap convenience flag for zero-touch first container startup.
-- Wire `repository_dispatch` from `polyglot-server` to private IaC (`polyglot-infra-selfhosted`) deploying `relay` + Caddy auto-HTTPS on AWS Lightsail via AWS OIDC ephemeral SSH certificates (zero long-lived SSH secrets), with healthcheck verification and automatic rollback.
+- Deploy `relay` + Caddy auto-HTTPS on AWS Lightsail (`ap-northeast-1a`, direct Route 53 DNS without Cloudflare Free proxy detours for low-latency China Mainland access) via the private IaC repository:
+  - GitHub `package` webhook → OpenTofu-managed AWS Lambda Function URL (HMAC-SHA256 verified) → `repository_dispatch` into private IaC.
+  - Zero permanently exposed public SSH port `22`; CI uses AWS OIDC to open `22` strictly for the runner's `/32` IP, mint an ephemeral Lightsail SSH certificate, harden host & roll out with healthcheck/rollback, and always close the `/32` rule on exit.
 
 ### Phase 2 — Server Core: Pluggable Storage, Profiles, BYOK/BYOS & RBAC/ABAC
 - Implement `internal/store` interface with `none` (C2C), pure-Go SQLite (`modernc.org/sqlite`), and PostgreSQL (`pgx/v5`) backends plus S3-compatible object store adapter for encrypted credential/workspace bundles.
